@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       upstream_tag:
-        description: Upstream aio-coding-hub tag to build (for example v0.60.28)
+        description: Upstream aio-coding-hub tag to build (for example aio-coding-hub-v0.60.28)
         required: true
         type: string
       prerelease:
@@ -36,13 +36,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="${UPSTREAM_TAG#refs/tags/}"
-          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          prefix='aio-coding-hub-'
+          if [[ "$tag" != "$prefix"* ]]; then
+            echo "Expected upstream tag prefix: ${prefix}vX.Y.Z; got: $tag" >&2
+            exit 1
+          fi
+          version_tag="${tag#"$prefix"}"
+          if [[ ! "$version_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid upstream tag: $tag" >&2
             exit 1
           fi
-          version="${tag#v}"
+          version="${version_tag#v}"
           echo "upstream_tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "release_tag=aio-mod-$tag" >> "$GITHUB_OUTPUT"
+          echo "release_tag=aio-mod-$version_tag" >> "$GITHUB_OUTPUT"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
