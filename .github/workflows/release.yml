@@ -164,6 +164,40 @@ jobs:
             exit 1
           fi
 
+      - name: Build Windows portable ZIP
+        if: startsWith(matrix.platform, 'windows-')
+        shell: pwsh
+        working-directory: upstream
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+          VERSION_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+        run: |
+          $targetDir = "src-tauri/target/$env:TARGET/release"
+          $exePath = Join-Path $targetDir "AIO Coding Hub.exe"
+          if (-not (Test-Path $exePath)) {
+            $exePath = Join-Path $targetDir "aio-coding-hub.exe"
+          }
+          if (-not (Test-Path $exePath)) {
+            Write-Error "Cannot find built application exe in $targetDir"
+            Get-ChildItem $targetDir -Filter "*.exe" | ForEach-Object { Write-Host $_.FullName }
+            exit 1
+          }
+
+          $portableDir = "portable-build/AIO Coding Hub"
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+          Copy-Item $exePath $portableDir
+          $resourceDir = Join-Path $targetDir "resources"
+          if (Test-Path $resourceDir) {
+            Copy-Item -Recurse $resourceDir (Join-Path $portableDir "resources")
+          }
+
+          $assetDir = "dist-assets/$env:ARTIFACT"
+          New-Item -ItemType Directory -Path $assetDir -Force | Out-Null
+          $zipPath = Join-Path $assetDir "aio-coding-hub-$env:VERSION_TAG-windows-x64-portable.zip"
+          Compress-Archive -Path "$portableDir/*" -DestinationPath $zipPath -Force
+          Get-Item $zipPath | Select-Object Name, Length
+
       - name: Upload platform artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
