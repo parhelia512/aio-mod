@@ -1,0 +1,583 @@
+diff --git a/src-tauri/src/infra/settings/types.rs b/src-tauri/src/infra/settings/types.rs
+--- a/src-tauri/src/infra/settings/types.rs
++++ b/src-tauri/src/infra/settings/types.rs
+@@ -122,6 +122,7 @@ pub struct AppSettings {
+     // Start with window hidden when auto-starting (silent startup).
+     pub start_minimized: bool,
+     pub tray_enabled: bool,
++    pub lightweight_mode: bool,
+     // Startup crash recovery for CLI proxy takeover (default enabled).
+     pub enable_cli_proxy_startup_recovery: bool,
+     pub log_retention_days: u32,
+@@ -212,6 +213,7 @@ impl Default for AppSettings {
+             auto_start: false,
+             start_minimized: false,
+             tray_enabled: true,
++            lightweight_mode: false,
+             enable_cli_proxy_startup_recovery: DEFAULT_ENABLE_CLI_PROXY_STARTUP_RECOVERY,
+             log_retention_days: DEFAULT_LOG_RETENTION_DAYS,
+             request_log_retention_days: DEFAULT_REQUEST_LOG_RETENTION_DAYS,
+
+diff --git a/src-tauri/src/infra/settings/defaults.rs b/src-tauri/src/infra/settings/defaults.rs
+--- a/src-tauri/src/infra/settings/defaults.rs
++++ b/src-tauri/src/infra/settings/defaults.rs
+@@ -2,7 +2,7 @@
+ 
+ use std::time::Duration;
+ 
+-pub const SCHEMA_VERSION: u32 = 39;
++pub const SCHEMA_VERSION: u32 = 40;
+ pub const DEFAULT_GATEWAY_PORT: u16 = 37123;
+ pub const MAX_GATEWAY_PORT: u16 = 37199;
+ pub const DEFAULT_PROVIDER_COOLDOWN_SECONDS: u32 = 30;
+@@ -46,6 +46,7 @@ pub(super) const SCHEMA_VERSION_ADD_IMAGE_GEN_STORAGE_DIR: u32 = 36;
+ pub(super) const SCHEMA_VERSION_ALIGN_CCH_GATEWAY_RECTIFIERS: u32 = 37;
+ pub(super) const SCHEMA_VERSION_ADD_CODEX_RESPONSES_WEBSOCKET: u32 = 38;
+ pub(super) const SCHEMA_VERSION_AGY_WSL_GATEWAY: u32 = 39;
++pub(super) const SCHEMA_VERSION_ADD_LIGHTWEIGHT_MODE: u32 = 40;
+ 
+ pub(super) const DEFAULT_LOG_RETENTION_DAYS: u32 = 7;
+ pub(super) const MAX_LOG_RETENTION_DAYS: u32 = 3650;
+
+diff --git a/src-tauri/src/infra/settings/migration.rs b/src-tauri/src/infra/settings/migration.rs
+--- a/src-tauri/src/infra/settings/migration.rs
++++ b/src-tauri/src/infra/settings/migration.rs
+@@ -724,9 +724,20 @@ fn migrate_agy_wsl_gateway(settings: &mut AppSettings, schema_version_present: b
+     true
+ }
+ 
++fn migrate_add_lightweight_mode(
++    settings: &mut AppSettings,
++    schema_version_present: bool,
++) -> bool {
++    migrate_bump_schema_version(
++        settings,
++        schema_version_present,
++        SCHEMA_VERSION_ADD_LIGHTWEIGHT_MODE,
++    )
++}
++
+ type SettingsMigration = fn(&mut AppSettings, bool) -> bool;
+ 
+-const SETTINGS_MIGRATIONS: [SettingsMigration; 33] = [
++const SETTINGS_MIGRATIONS: [SettingsMigration; 34] = [
+     migrate_disable_upstream_timeouts,
+     migrate_add_gateway_rectifiers,
+     migrate_add_circuit_breaker_notice,
+@@ -760,6 +771,7 @@ const SETTINGS_MIGRATIONS: [SettingsMigration; 33] = [
+     migrate_align_cch_gateway_rectifiers,
+     migrate_add_codex_responses_websocket,
+     migrate_agy_wsl_gateway,
++    migrate_add_lightweight_mode,
+ ];
+ 
+ fn apply_settings_migrations(settings: &mut AppSettings, schema_version_present: bool) -> bool {
+
+diff --git a/src-tauri/src/app/settings_service.rs b/src-tauri/src/app/settings_service.rs
+--- a/src-tauri/src/app/settings_service.rs
++++ b/src-tauri/src/app/settings_service.rs
+@@ -156,6 +156,7 @@ pub(crate) struct SettingsView {
+     pub auto_start: bool,
+     pub start_minimized: bool,
+     pub tray_enabled: bool,
++    pub lightweight_mode: bool,
+     pub enable_cli_proxy_startup_recovery: bool,
+     pub log_retention_days: u32,
+     pub request_log_retention_days: u32,
+@@ -266,6 +267,12 @@ pub(crate) struct CodexSessionIdCompletionUpdate {
+     pub enable_codex_session_id_completion: bool,
+ }
+ 
++#[derive(Debug, Clone, serde::Deserialize, specta::Type)]
++#[serde(rename_all = "camelCase")]
++pub(crate) struct LightweightModeUpdate {
++    pub lightweight_mode: bool,
++}
++
+ #[derive(Debug, Clone)]
+ struct SettingsRuntimePlan {
+     gateway_rebind_required: bool,
+@@ -296,6 +303,7 @@ impl From<&settings::AppSettings> for SettingsView {
+             auto_start: value.auto_start,
+             start_minimized: value.start_minimized,
+             tray_enabled: value.tray_enabled,
++            lightweight_mode: value.lightweight_mode,
+             enable_cli_proxy_startup_recovery: value.enable_cli_proxy_startup_recovery,
+             log_retention_days: value.log_retention_days,
+             request_log_retention_days: value.request_log_retention_days,
+@@ -591,6 +599,30 @@ pub(crate) async fn settings_get(app: tauri::AppHandle) -> Result<SettingsView,
+     .map_err(Into::into)
+ }
+ 
++pub(crate) async fn settings_lightweight_mode_set(
++    app: tauri::AppHandle,
++    update: LightweightModeUpdate,
++) -> Result<SettingsView, String> {
++    let _lifecycle = crate::app::gateway_lifecycle_lock::lock().await;
++    let app_for_work = app.clone();
++    let settings_view = blocking::run("settings_lightweight_mode_set", move || {
++        write_settings_view(&app_for_work, move |settings| {
++            settings.lightweight_mode = update.lightweight_mode;
++            Ok(())
++        })
++    })
++    .await
++    .map_err(|error| error.to_string())?;
++
++    if update.lightweight_mode {
++        resident::enter_lightweight_mode(&app)?;
++    } else {
++        resident::exit_lightweight_mode(&app)?;
++    }
++
++    Ok(settings_view)
++}
++
+ pub(crate) async fn settings_set_impl(
+     app: tauri::AppHandle,
+     db_state: &DbInitState,
+@@ -884,6 +916,7 @@ where
+                 auto_start: next_auto_start,
+                 start_minimized,
+                 tray_enabled,
++                lightweight_mode: previous.lightweight_mode,
+                 enable_cli_proxy_startup_recovery,
+                 log_retention_days,
+                 request_log_retention_days,
+@@ -1155,6 +1188,29 @@ async fn wsl_auto_sync_after_settings(app: &tauri::AppHandle) -> Result<(), Stri
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn lightweight_mode_is_backend_owned_and_visible_in_settings_view() {
++        let base = serde_json::json!({
++            "preferredPort": 37123,
++            "autoStart": false,
++            "logRetentionDays": 7,
++            "failoverMaxAttemptsPerProvider": 2,
++            "failoverMaxProvidersToTry": 3,
++            "lightweightMode": true
++        });
++        let update: SettingsUpdate = serde_json::from_value(base).unwrap();
++        let previous = settings::AppSettings {
++            lightweight_mode: true,
++            ..settings::AppSettings::default()
++        };
++        let next = settings::AppSettings {
++            lightweight_mode: previous.lightweight_mode,
++            ..settings::AppSettings::default()
++        };
++        assert!(serde_json::to_value(update).unwrap().get("lightweightMode").is_none());
++        assert!(SettingsView::from(&next).lightweight_mode);
++    }
++
+     #[test]
+     fn websocket_settings_contract_preserves_optional_update_and_syncs_cli() {
+         let base = serde_json::json!({ "preferredPort": 37123, "autoStart": false, "logRetentionDays": 7, "failoverMaxAttemptsPerProvider": 2, "failoverMaxProvidersToTry": 3 });
+
+diff --git a/src-tauri/src/app/resident.rs b/src-tauri/src/app/resident.rs
+--- a/src-tauri/src/app/resident.rs
++++ b/src-tauri/src/app/resident.rs
+@@ -7,6 +7,8 @@ const TRAY_ID: &str = "main-tray";
+ #[cfg(all(desktop, not(target_os = "macos")))]
+ const TRAY_MENU_TOGGLE_ID: &str = "tray.toggle";
+ #[cfg(all(desktop, not(target_os = "macos")))]
++const TRAY_MENU_LIGHTWEIGHT_ID: &str = "tray.lightweight";
++#[cfg(all(desktop, not(target_os = "macos")))]
+ const TRAY_MENU_QUIT_ID: &str = "tray.quit";
+ const LIFECYCLE_INTENT_IDLE: u8 = 0;
+ const LIFECYCLE_INTENT_EXIT: u8 = 1;
+@@ -14,6 +16,7 @@ const LIFECYCLE_INTENT_RESTART: u8 = 2;
+ 
+ pub struct ResidentState {
+     tray_enabled: AtomicBool,
++    lightweight_mode: AtomicBool,
+     lifecycle_intent: AtomicU8,
+ }
+ 
+@@ -21,6 +24,7 @@ impl Default for ResidentState {
+     fn default() -> Self {
+         Self {
+             tray_enabled: AtomicBool::new(true),
++            lightweight_mode: AtomicBool::new(false),
+             lifecycle_intent: AtomicU8::new(LIFECYCLE_INTENT_IDLE),
+         }
+     }
+@@ -43,6 +47,14 @@ impl ResidentState {
+         self.tray_enabled.load(Ordering::Relaxed)
+     }
+ 
++    pub fn set_lightweight_mode(&self, enabled: bool) {
++        self.lightweight_mode.store(enabled, Ordering::Release);
++    }
++
++    pub fn lightweight_mode(&self) -> bool {
++        self.lightweight_mode.load(Ordering::Acquire)
++    }
++
+     pub fn begin_exit(&self) {
+         self.lifecycle_intent
+             .store(LIFECYCLE_INTENT_EXIT, Ordering::Release);
+@@ -78,11 +90,21 @@ pub fn setup_tray(_app: &tauri::AppHandle) -> crate::shared::error::AppResult<()
+ #[cfg(not(desktop))]
+ pub fn show_main_window(_app: &tauri::AppHandle) {}
+ 
++#[cfg(not(desktop))]
++pub fn enter_lightweight_mode(_app: &tauri::AppHandle) -> crate::shared::error::AppResult<()> {
++    Ok(())
++}
++
++#[cfg(not(desktop))]
++pub fn exit_lightweight_mode(_app: &tauri::AppHandle) -> crate::shared::error::AppResult<()> {
++    Ok(())
++}
++
+ #[cfg(not(desktop))]
+ pub fn on_window_event(_window: &tauri::Window, _event: &tauri::WindowEvent) {}
+ 
+ #[cfg(all(desktop, not(target_os = "macos")))]
+-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
++use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+ #[cfg(desktop)]
+ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+ #[cfg(desktop)]
+@@ -110,15 +132,30 @@ pub fn setup_tray(app: &tauri::AppHandle) -> crate::shared::error::AppResult<()>
+         let toggle_item =
+             MenuItem::with_id(app, TRAY_MENU_TOGGLE_ID, "显示/隐藏", true, None::<&str>)
+                 .map_err(|e| format!("failed to create tray toggle menu item: {e}"))?;
++        let lightweight_item = CheckMenuItem::with_id(
++            app,
++            TRAY_MENU_LIGHTWEIGHT_ID,
++            "轻量模式",
++            true,
++            app.state::<ResidentState>().lightweight_mode(),
++            None::<&str>,
++        )
++        .map_err(|e| format!("failed to create tray lightweight menu item: {e}"))?;
+         let quit_item = MenuItem::with_id(app, TRAY_MENU_QUIT_ID, "退出", true, None::<&str>)
+             .map_err(|e| format!("failed to create tray quit menu item: {e}"))?;
+         let separator = PredefinedMenuItem::separator(app)
+             .map_err(|e| format!("failed to create tray menu separator: {e}"))?;
+ 
+-        let menu = Menu::with_items(app, &[&toggle_item, &separator, &quit_item])
+-            .map_err(|e| format!("failed to create tray menu: {e}"))?;
++        let menu = Menu::with_items(
++            app,
++            &[&toggle_item, &lightweight_item, &separator, &quit_item],
++        )
++        .map_err(|e| format!("failed to create tray menu: {e}"))?;
+ 
+         let toggle_id = toggle_item.id().clone();
++        let lightweight_id = lightweight_item.id().clone();
++        let lightweight_item_for_event = lightweight_item.clone();
++        let lightweight_item_for_state = lightweight_item.clone();
+         let quit_id = quit_item.id().clone();
+ 
+         tray_builder.menu(&menu).on_menu_event(move |app, event| {
+@@ -129,6 +166,26 @@ pub fn setup_tray(app: &tauri::AppHandle) -> crate::shared::error::AppResult<()>
+             }
+             if event.id == toggle_id {
+                 toggle_main_window(app);
++                return;
++            }
++            if event.id == lightweight_id {
++                let enabled = lightweight_item_for_event.is_checked().unwrap_or(false);
++                let app = app.clone();
++                let lightweight_item = lightweight_item_for_event.clone();
++                let lightweight_item_for_rollback = lightweight_item.clone();
++                tauri::async_runtime::spawn(async move {
++                    if let Err(error) = crate::app::settings_service::settings_lightweight_mode_set(
++                        app.clone(),
++                        crate::app::settings_service::LightweightModeUpdate {
++                            lightweight_mode: enabled,
++                        },
++                    )
++                    .await
++                    {
++                        let _ = lightweight_item_for_rollback.set_checked(!enabled);
++                        tracing::error!(%error, "failed to toggle lightweight mode from tray");
++                    }
++                });
+             }
+         })
+     };
+@@ -160,22 +217,94 @@ fn should_show_main_window(event: &TrayIconEvent) -> bool {
+ 
+ #[cfg(desktop)]
+ pub fn show_main_window(app: &tauri::AppHandle) {
+-    let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
++    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none()
++        && app.state::<ResidentState>().lightweight_mode()
++    {
++        let app = app.clone();
++        tauri::async_runtime::spawn(async move {
++            if let Err(error) = crate::app::settings_service::settings_lightweight_mode_set(
++                app.clone(),
++                crate::app::settings_service::LightweightModeUpdate {
++                    lightweight_mode: false,
++                },
++            )
++            .await
++            {
++                tracing::error!(%error, "failed to exit lightweight mode when showing main window");
++            }
++        });
+         return;
+-    };
++    }
++
++    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
++        if let Err(error) = build_main_window(app, true) {
++            tracing::error!(%error, "failed to restore main window");
++            return;
++        }
++    }
+ 
+-    let _ = window.show();
+-    let _ = window.unminimize();
+-    let _ = window.set_focus();
++    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
++        let _ = window.show();
++        let _ = window.unminimize();
++        let _ = window.set_focus();
++    }
+ 
+     #[cfg(target_os = "macos")]
+     set_dock_visibility(app, true);
+ 
+-    // A WebView that died while the window was hidden should be repaired the
+-    // moment the user opens the window, not on the next watchdog tick.
+     crate::app::heartbeat_watchdog::on_main_window_shown(app);
+ }
+ 
++#[cfg(desktop)]
++pub fn enter_lightweight_mode(app: &tauri::AppHandle) -> crate::shared::error::AppResult<()> {
++    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
++        window
++            .destroy()
++            .map_err(|error| format!("failed to destroy main window for lightweight mode: {error}"))?;
++    }
++    app.state::<ResidentState>().set_lightweight_mode(true);
++    #[cfg(target_os = "macos")]
++    set_dock_visibility(app, false);
++    Ok(())
++}
++
++#[cfg(desktop)]
++pub fn exit_lightweight_mode(app: &tauri::AppHandle) -> crate::shared::error::AppResult<()> {
++    if app.get_webview_window(MAIN_WINDOW_LABEL).is_none() {
++        build_main_window(app, true)?;
++    }
++    app.state::<ResidentState>().set_lightweight_mode(false);
++    #[cfg(target_os = "macos")]
++    set_dock_visibility(app, true);
++    Ok(())
++}
++
++
++#[cfg(desktop)]
++fn build_main_window(app: &tauri::AppHandle, show: bool) -> crate::shared::error::AppResult<()> {
++    let window_config = app
++        .config()
++        .app
++        .windows
++        .iter()
++        .find(|config| config.label == MAIN_WINDOW_LABEL)
++        .cloned()
++        .ok_or_else(|| "main window configuration is missing".to_string())?;
++    let mut config = window_config;
++    config.visible = show;
++    let window = tauri::webview::WebviewWindowBuilder::from_config(app, &config)
++        .map_err(|error| format!("failed to build main window: {error}"))?
++        .build()
++        .map_err(|error| format!("failed to build main window: {error}"))?;
++    crate::app::window_chrome::apply_main_window_chrome(&window);
++    if show {
++        let _ = window.show();
++        let _ = window.unminimize();
++        let _ = window.set_focus();
++    }
++    Ok(())
++}
++
+ /// Called on startup when `start_minimized` is enabled.
+ /// The window starts hidden (via `visible: false` in tauri.conf.json).
+ /// On macOS we also hide the dock icon so the app is tray-only.
+@@ -207,6 +336,7 @@ fn set_dock_visibility(app: &tauri::AppHandle, visible: bool) {
+ #[cfg(all(desktop, not(target_os = "macos")))]
+ fn toggle_main_window(app: &tauri::AppHandle) {
+     let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) else {
++        show_main_window(app);
+         return;
+     };
+ 
+@@ -305,6 +435,16 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn lightweight_mode_state_defaults_off_and_tracks_updates() {
++        let state = ResidentState::default();
++        assert!(!state.lightweight_mode());
++        state.set_lightweight_mode(true);
++        assert!(state.lightweight_mode());
++        state.set_lightweight_mode(false);
++        assert!(!state.lightweight_mode());
++    }
++
+     #[test]
+     fn close_request_hides_to_tray_when_resident_mode_enabled() {
+         let state = ResidentState::default();
+
+diff --git a/src-tauri/src/app/startup_settings.rs b/src-tauri/src/app/startup_settings.rs
+--- a/src-tauri/src/app/startup_settings.rs
++++ b/src-tauri/src/app/startup_settings.rs
+@@ -55,10 +55,18 @@ pub(crate) fn apply_window_state(
+     app_handle
+         .state::<resident::ResidentState>()
+         .set_tray_enabled(settings.tray_enabled);
++    app_handle
++        .state::<resident::ResidentState>()
++        .set_lightweight_mode(settings.lightweight_mode);
+ 
+-    if settings.start_minimized {
++    if settings.lightweight_mode {
++        if let Err(error) = resident::enter_lightweight_mode(app_handle) {
++            tracing::error!(%error, "failed to restore lightweight mode at startup");
++            resident::show_main_window(app_handle);
++        }
++    } else if settings.start_minimized {
+         resident::hide_main_window_on_startup(app_handle);
+-    } else {
++    } else if !settings.start_minimized {
+         resident::show_main_window(app_handle);
+     }
+ }
+
+diff --git a/src-tauri/src/commands/settings.rs b/src-tauri/src/commands/settings.rs
+--- a/src-tauri/src/commands/settings.rs
++++ b/src-tauri/src/commands/settings.rs
+@@ -5,7 +5,7 @@ use crate::app_state::DbInitState;
+ 
+ pub(crate) use crate::app::settings_service::{
+     CircuitBreakerNoticeUpdate, CodexSessionIdCompletionUpdate, GatewayRectifierSettingsUpdate,
+-    SettingsMutationResult, SettingsUpdate, SettingsView,
++    LightweightModeUpdate, SettingsMutationResult, SettingsUpdate, SettingsView,
+ };
+ 
+ #[tauri::command]
+@@ -50,3 +50,12 @@ pub(crate) async fn settings_codex_session_id_completion_set(
+ ) -> Result<SettingsView, String> {
+     settings_service::settings_codex_session_id_completion_set(app, update).await
+ }
++
++#[tauri::command]
++#[specta::specta]
++pub(crate) async fn settings_lightweight_mode_set(
++    app: tauri::AppHandle,
++    update: LightweightModeUpdate,
++) -> Result<SettingsView, String> {
++    settings_service::settings_lightweight_mode_set(app, update).await
++}
+
+diff --git a/src-tauri/src/commands/registry.rs b/src-tauri/src/commands/registry.rs
+--- a/src-tauri/src/commands/registry.rs
++++ b/src-tauri/src/commands/registry.rs
+@@ -21,6 +21,7 @@ macro_rules! generated_command_registry {
+             settings_gateway_rectifier_set => crate::commands::settings::settings_gateway_rectifier_set,
+             settings_circuit_breaker_notice_set => crate::commands::settings::settings_circuit_breaker_notice_set,
+             settings_codex_session_id_completion_set => crate::commands::settings::settings_codex_session_id_completion_set,
++            settings_lightweight_mode_set => crate::commands::settings::settings_lightweight_mode_set,
+             config_export => crate::commands::config_migrate::config_export,
+             config_import => crate::commands::config_migrate::config_import,
+             // ── app ──
+
+diff --git a/src/generated/bindings.ts b/src/generated/bindings.ts
+--- a/src/generated/bindings.ts
++++ b/src/generated/bindings.ts
+@@ -61,6 +61,19 @@ export const commands = {
+       else return { status: "error", error: e as any };
+     }
+   },
++  async settingsLightweightModeSet(
++    update: LightweightModeUpdate
++  ): Promise<Result<SettingsView, string>> {
++    try {
++      return {
++        status: "ok",
++        data: await TAURI_INVOKE("settings_lightweight_mode_set", { update }),
++      };
++    } catch (e) {
++      if (e instanceof Error) throw e;
++      else return { status: "error", error: e as any };
++    }
++  },
+   async configExport(filePath: string): Promise<Result<boolean, string>> {
+     try {
+       return { status: "ok", data: await TAURI_INVOKE("config_export", { filePath }) };
+@@ -4074,6 +4087,7 @@ export type SettingsView = {
+   auto_start: boolean;
+   start_minimized: boolean;
+   tray_enabled: boolean;
++  lightweight_mode: boolean;
+   enable_cli_proxy_startup_recovery: boolean;
+   log_retention_days: number;
+   request_log_retention_days: number;
+
+diff --git a/src/services/settings/settings.ts b/src/services/settings/settings.ts
+--- a/src/services/settings/settings.ts
++++ b/src/services/settings/settings.ts
+@@ -120,6 +120,7 @@ type SettingsViewKeysHandledOutsideCreateInput =
+   | "schema_version"
+   | "enable_circuit_breaker_notice"
+   | "enable_codex_session_id_completion"
++  | "lightweight_mode"
+   | "response_fixer_max_json_depth"
+   | "response_fixer_max_fix_size"
+   | "upstream_proxy_password_configured";
+
+diff --git a/src/services/settings/__tests__/settings.test.ts b/src/services/settings/__tests__/settings.test.ts
+--- a/src/services/settings/__tests__/settings.test.ts
++++ b/src/services/settings/__tests__/settings.test.ts
+@@ -125,6 +125,7 @@ describe("services/settings/settings", () => {
+     expect(input).not.toHaveProperty("cx2ccFallbackModelMain");
+     expect(input).not.toHaveProperty("codex_oauth_compatible_proxy_mode");
+     expect(input).not.toHaveProperty("codex_responses_websocket_enabled");
++    expect(input).not.toHaveProperty("lightweightMode");
+   });
+ 
+   it("rejects invalid settings at the frontend boundary before IPC", async () => {
+
+diff --git a/src/test/fixtures/settings.ts b/src/test/fixtures/settings.ts
+--- a/src/test/fixtures/settings.ts
++++ b/src/test/fixtures/settings.ts
+@@ -25,6 +25,7 @@ export function createTestAppSettings(overrides?: Partial<AppSettings>): AppSett
+     auto_start: false,
+     start_minimized: false,
+     tray_enabled: true,
++    lightweight_mode: false,
+     enable_cli_proxy_startup_recovery: true,
+     log_retention_days: 7,
+     request_log_retention_days: 0,
+
+diff --git a/src/test/msw/state.ts b/src/test/msw/state.ts
+--- a/src/test/msw/state.ts
++++ b/src/test/msw/state.ts
+@@ -32,7 +32,7 @@ const DEFAULT_CLI_PROXY_STATUS: CliProxyStatus[] = [
+ // schema_version and the historically drift-prone fields below are guarded by
+ // src/constants/__tests__/crossLayerContracts.test.ts.
+ const DEFAULT_SETTINGS: AppSettings = {
+-  schema_version: 39,
++  schema_version: 40,
+   preferred_port: 37123,
+   show_home_heatmap: true,
+   show_home_usage: true,
+@@ -51,6 +51,7 @@ const DEFAULT_SETTINGS: AppSettings = {
+   auto_start: false,
+   start_minimized: false,
+   tray_enabled: true,
++  lightweight_mode: false,
+   enable_cli_proxy_startup_recovery: true,
+   log_retention_days: 7,
+   request_log_retention_days: 0,
+
