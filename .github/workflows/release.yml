@@ -122,11 +122,30 @@ jobs:
         working-directory: upstream
         run: pnpm install --frozen-lockfile
 
-      - name: Build Tauri bundles without updater artifacts
+      - name: Prepare updater signing key
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY_SECRET: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD_SECRET: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          raw_key="${TAURI_SIGNING_PRIVATE_KEY_SECRET:-}"
+          raw_pwd="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD_SECRET:-}"
+          if [[ -z "${raw_key//[[:space:]]/}" || -z "$raw_pwd" ]]; then
+            echo "Configure TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD in aio-mod repository secrets." >&2
+            exit 1
+          fi
+          key_b64="$(printf '%s' "$raw_key" | tr -d '\r\n\t ')"
+          echo "TAURI_SIGNING_PRIVATE_KEY=$key_b64" >> "$GITHUB_ENV"
+          echo "TAURI_SIGNING_PRIVATE_KEY_PASSWORD=$raw_pwd" >> "$GITHUB_ENV"
+
+      - name: Build Tauri bundles
         working-directory: upstream
         env:
           GITHUB_ACTIONS: 'true'
-        run: pnpm tauri:build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -c '{"bundle":{"createUpdaterArtifacts":false}}'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ env.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri:build -- --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
       - name: Collect build artifacts
         shell: bash
